@@ -1,0 +1,47 @@
+# Panel runtime host (self-hosted copy)
+
+This is AutoCompute's `panel/runtime-server` (from `scaleaimarkets/compute-prod`), with
+three additions for small, free hosts:
+
+- **Resume after restart** — the last deployment of each project is saved to
+  `<PANEL_RUNTIME_ROOT>/state/<deploymentId>.json`. After a host restart the
+  runtime starts that deployment again on its port, so Panel's serve plane keeps
+  working without a new deploy.
+- **Old deployments are pruned** — when a new deployment of a project is
+  running, older stopped copies of the same project are removed from disk.
+- **Outbound heartbeat** — when `PANEL_RUNTIME_HEARTBEAT_URL` is set, the host
+  sends a GET request every `PANEL_RUNTIME_HEARTBEAT_MS` (default 120 s). This
+  keeps hosts that sleep on outbound-idle awake.
+
+Everything else (API, auth, build/start logic) is unchanged from upstream.
+
+## Run
+
+```bash
+PORT=9100 \
+PANEL_RUNTIME_TOKEN=<shared secret> \
+PANEL_RUNTIME_ROOT=/data/panel-runtime \
+PANEL_RUNTIME_HEARTBEAT_URL=https://autocompute.scaleai.markets/api/auth/me \
+node index.js
+```
+
+Health check: `GET /health` (no token).
+
+Then set on the AutoCompute deployment:
+
+- `PANEL_RUNTIME_URL=https://<host public URL>`
+- `PANEL_RUNTIME_TOKEN=<same shared secret>`
+
+Requires Node.js 20+ and `git`. Docker is only needed for `container` projects.
+
+## Notes for small hosts (512 MB RAM)
+
+A native `next build` of VentureshipServer peaks around 1.3 GB RSS, so on a
+512 MB host deploy a **prebuilt** branch: commit `.next/standalone` (which
+holds `server.js`, its traced `node_modules`, `.next/static` and `public`) plus
+a `package.json` with `"start": "node .next/standalone/server.js"`, and set the
+Panel project's install and build commands to empty. The host then only clones
+and runs the server (about 200 MB RSS).
+
+The `Dockerfile` here is the upstream one with the patched `index.js` and
+`adapters/`.

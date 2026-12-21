@@ -1,0 +1,59 @@
+FROM node:20-bookworm-slim
+
+ARG GO_VERSION=1.22.5
+ARG DOCKER_VERSION=27.5.1
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git ca-certificates curl bash python3 python3-pip python3-venv \
+  && rm -rf /var/lib/apt/lists/*
+
+# Go toolchain for Go server applications.
+RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz" \
+  | tar -C /usr/local -xzf -
+
+# Bun runtime for Elysia, Edge functions and other Bun applications.
+ENV BUN_INSTALL=/usr/local/bun
+RUN curl -fsSL https://bun.sh/install | bash
+
+# Ruby for Ruby raw functions (api/*.rb).
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ruby ruby-dev build-essential \
+  && rm -rf /var/lib/apt/lists/* \
+  && gem install bundler webrick --no-document
+
+# Rust toolchain for Rust server applications.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+  | sh -s -- -y --profile minimal --no-modify-path
+
+# Wasmtime for WebAssembly WASI HTTP components.
+ENV WASMTIME_HOME=/usr/local/wasmtime
+RUN curl -sSf https://wasmtime.dev/install.sh | bash
+
+# Docker CLI only; container jobs use a Docker daemon on the host when
+# /var/run/docker.sock is available.
+RUN ARCH="$(dpkg --print-architecture)" \
+  && case "$ARCH" in arm64) DOCKER_ARCH=aarch64 ;; armhf) DOCKER_ARCH=armhf ;; *) DOCKER_ARCH="$ARCH" ;; esac \
+  && curl -fsSL "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_VERSION}.tgz" \
+  | tar -C /tmp -xzf - \
+  && cp /tmp/docker/docker /usr/local/bin/docker \
+  && rm -rf /tmp/docker
+
+# Yarn and pnpm for repositories that use their lockfiles.
+RUN npm install -g yarn pnpm@9 --no-audit --no-fund
+
+ENV PATH="/usr/local/go/bin:/usr/local/bun/bin:/usr/local/cargo/bin:/usr/local/wasmtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    NODE_ENV=production \
+    PORT=9100 \
+    PANEL_RUNTIME_ROOT=/var/lib/panel-runtime
+
+WORKDIR /app
+COPY index.js package.json ./
+COPY adapters ./adapters
+
+RUN mkdir -p /var/lib/panel-runtime
+VOLUME /var/lib/panel-runtime
+EXPOSE 9100
+
+CMD ["node", "index.js"]

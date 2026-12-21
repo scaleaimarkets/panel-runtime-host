@@ -1,0 +1,18 @@
+# Render Blueprint — free Panel runtime host (512 MB RAM, 0.1 CPU, sleeps when idle).
+# Set PANEL_RUNTIME_TOKEN in the Render dashboard (it is not stored here).
+services:
+  - type: web
+    name: panel-runtime-host
+    runtime: docker
+    plan: free
+    region: oregon
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PANEL_RUNTIME_ROOT
+        value: /var/lib/panel-runtime
+      - key: PANEL_RUNTIME_TOKEN
+        sync: false

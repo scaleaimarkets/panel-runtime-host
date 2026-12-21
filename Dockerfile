@@ -1,0 +1,22 @@
+# Slim runtime host image for small free hosts (Render, Railway, Botkeep-like).
+# Installs Node.js 22, git, bash and curl. It runs server-runtime projects and
+# builds static/prebuilt ones. Docker is not available in this image, so
+# "container" projects need the full image (Dockerfile.full).
+FROM node:22-bookworm-slim
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git ca-certificates curl bash \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY package.json index.js ./
+COPY adapters ./adapters
+
+ENV NODE_ENV=production \
+    PORT=9100 \
+    PANEL_RUNTIME_ROOT=/var/lib/panel-runtime \
+    PANEL_RUNTIME_BUILD_TIMEOUT_MS=600000 \
+    PANEL_RUNTIME_READY_TIMEOUT_MS=90000
+
+EXPOSE 9100
+CMD ["node", "index.js"]
