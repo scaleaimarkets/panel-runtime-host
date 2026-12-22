@@ -45,6 +45,9 @@ const MAX_APPS = Number(process.env.PANEL_RUNTIME_MAX_APPS || 100);
 // Free hosts wipe the local disk on restart. With this on, the clone token is
 // kept in the state file so a restart can re-clone and rebuild without help.
 const KEEP_GIT_TOKEN = process.env.PANEL_RUNTIME_KEEP_GIT_TOKEN === '1';
+// Durable deployment state (CosmoBase REST URL + service key). Optional.
+const STATE_STORE_URL = String(process.env.PANEL_RUNTIME_STATE_URL || '').replace(/\/+$/, '');
+const STATE_STORE_KEY = String(process.env.PANEL_RUNTIME_STATE_KEY || '');
 const LOG_LIMIT = 500;
 const MAX_OUTPUT_FILES = Number(process.env.PANEL_RUNTIME_MAX_FILES || 5000);
 const MAX_OUTPUT_FILE_BYTES = Number(process.env.PANEL_RUNTIME_MAX_FILE_BYTES || 25 * 1024 * 1024);
@@ -468,6 +471,83 @@ function failApp(app, message) {
   saveState(app);
 }
 
+// ------------------------------------------------ durable state store
+//
+// Free hosts wipe the local disk on restart and spin-down. When a CosmoBase REST
+// URL and service key are configured, each deployment's state is also written to
+// the panel_runtime_state table, and restoreApps() brings apps back from there.
+
+function stateStoreOn() {
+  return Boolean(STATE_STORE_URL && STATE_STORE_KEY);
+}
+
+function stateStoreHeaders(extra = {}) {
+  return {
+    apikey: STATE_STORE_KEY,
+    Authorization: `Bearer ${STATE_STORE_KEY}`,
+    'Content-Type': 'application/json',
+    ...extra
+  };
+}
+
+async function remoteSaveState(rec) {
+  if (!stateStoreOn()) return;
+  try {
+    const res = await fetch(`${STATE_STORE_URL}/panel_runtime_state?on_conflict=id`, {
+      method: 'POST',
+      headers: stateStoreHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+      body: JSON.stringify({
+        id: rec.id,
+        job: rec.job,
+        running: rec.running,
+        port: rec.port,
+        git_token: rec.gitToken || null,
+        saved_at: rec.savedAt
+      }),
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!res.ok) console.error(`[runtime] state store save: HTTP ${res.status}`);
+  } catch (err) {
+    console.error(`[runtime] state store save failed: ${err.message}`);
+  }
+}
+
+async function remoteDeleteState(id) {
+  if (!stateStoreOn()) return;
+  try {
+    await fetch(`${STATE_STORE_URL}/panel_runtime_state?id=eq.${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: stateStoreHeaders(),
+      signal: AbortSignal.timeout(10000)
+    });
+  } catch {
+    /* best effort */
+  }
+}
+
+// On a cold start the REST service behind the gateway may still be waking up.
+async function remoteLoadStates() {
+  if (!stateStoreOn()) return [];
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      const res = await fetch(`${STATE_STORE_URL}/panel_runtime_state?select=*`, {
+        headers: stateStoreHeaders(),
+        cache: 'no-store',
+        signal: AbortSignal.timeout(30000)
+      });
+      if (res.ok) {
+        const rows = await res.json();
+        return Array.isArray(rows) ? rows : [];
+      }
+      console.error(`[runtime] state store load: HTTP ${res.status}`);
+    } catch (err) {
+      console.error(`[runtime] state store load failed: ${err.message}`);
+    }
+    await sleep(5000);
+  }
+  return [];
+}
+
 function stateFile(id) {
   return path.join(STATE_DIR, `${id}.json`);
 }
@@ -491,6 +571,7 @@ function saveState(app) {
     const tmp = `${file}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(rec));
     fs.renameSync(tmp, file);
+    void remoteSaveState(rec);
   } catch (err) {
     console.error(`[runtime] could not save state for ${app && app.id}: ${err.message}`);
   }
@@ -502,6 +583,7 @@ function removeState(id) {
   } catch {
     /* best effort */
   }
+  void remoteDeleteState(id);
 }
 
 /** Drop older, stopped deployments of the same project (small disks). */
@@ -734,20 +816,38 @@ async function restoreApps() {
   try {
     entries = fs.readdirSync(STATE_DIR).filter((f) => f.endsWith('.json'));
   } catch {
-    return;
+    entries = [];
   }
+  const records = [];
   for (const file of entries) {
-    let rec = null;
     try {
-      rec = JSON.parse(fs.readFileSync(path.join(STATE_DIR, file), 'utf8'));
+      records.push(JSON.parse(fs.readFileSync(path.join(STATE_DIR, file), 'utf8')));
     } catch {
       removeState(file.replace(/\.json$/, ''));
-      continue;
     }
-    const rawId = String((rec && rec.id) || file.replace(/\.json$/, ''));
+  }
+  // A restart or spin-down on a free host wipes the local state files too, so
+  // fall back to the durable copy in Postgres and bring the apps back from it.
+  if (records.length === 0 && stateStoreOn()) {
+    const rows = await remoteLoadStates();
+    for (const row of rows) {
+      if (!row || !row.id) continue;
+      records.push({
+        id: row.id,
+        job: row.job,
+        status: 'running',
+        startedAt: Number(row.saved_at) || Date.now(),
+        port: row.port || null,
+        running: Boolean(row.running),
+        gitToken: row.git_token || null
+      });
+    }
+    if (records.length > 0) console.log(`[runtime] loaded ${records.length} saved deployment(s) from the state store`);
+  }
+  for (const rec of records) {
     let id;
     try {
-      id = safeId(rawId);
+      id = safeId(String((rec && rec.id) || ''));
     } catch {
       continue;
     }
