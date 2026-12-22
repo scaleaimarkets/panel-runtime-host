@@ -605,6 +605,29 @@ function pruneOldDeployments(current) {
   }
 }
 
+/** One project serves one deployment at a time: stop and forget all the others. */
+function retireOtherDeployments(current) {
+  if (!current || !current.job) return;
+  for (const [id, other] of [...apps.entries()]) {
+    if (id === current.id) continue;
+    if (!other.job || other.job.projectId !== current.job.projectId) continue;
+    try {
+      stopProcess(other);
+    } catch {
+      /* best effort */
+    }
+    apps.delete(id);
+    removeState(id);
+    setTimeout(() => {
+      try {
+        fs.rmSync(other.dir, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
+    }, 100);
+  }
+}
+
 // ------------------------------------------------------------ build & start
 
 function installAdapters(workDir) {
@@ -844,6 +867,33 @@ async function restoreApps() {
     }
     if (records.length > 0) console.log(`[runtime] loaded ${records.length} saved deployment(s) from the state store`);
   }
+  // A project has one current deployment: restore only its newest record and
+  // drop the older ones, so a restart never brings back a pile of old apps.
+  {
+    const newest = new Map();
+    for (const rec of records) {
+      const pid = rec && rec.job && rec.job.projectId;
+      if (!pid) continue;
+      const ts = Number(rec.savedAt || rec.startedAt || 0);
+      const prev = newest.get(pid);
+      if (!prev || ts > Number(prev.savedAt || prev.startedAt || 0)) newest.set(pid, rec);
+    }
+    const keep = new Set([...newest.values()].map((r) => String(r.id)));
+    const kept = [];
+    for (const rec of records) {
+      const pid = rec && rec.job && rec.job.projectId;
+      if (pid && !keep.has(String(rec.id))) {
+        removeState(String(rec.id));
+        continue;
+      }
+      kept.push(rec);
+    }
+    if (kept.length !== records.length) {
+      console.log(`[runtime] keeping ${kept.length} current deployment(s), dropping ${records.length - kept.length} older one(s)`);
+    }
+    records.length = 0;
+    records.push(...kept);
+  }
   for (const rec of records) {
     let id;
     try {
@@ -949,6 +999,8 @@ async function buildAndStart(job) {
   };
   apps.set(id, app);
   pruneApps(id);
+  // The new deployment replaces the project's earlier one on this host.
+  retireOtherDeployments(app);
 
   try {
     if (!job.gitURL) throw new Error('gitURL is required');
