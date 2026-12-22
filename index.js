@@ -42,6 +42,9 @@ const APPS_DIR = path.join(ROOT, 'apps');
 const READY_TIMEOUT_MS = Number(process.env.PANEL_RUNTIME_READY_TIMEOUT_MS || 60000);
 const BUILD_TIMEOUT_MS = Number(process.env.PANEL_RUNTIME_BUILD_TIMEOUT_MS || 600000);
 const MAX_APPS = Number(process.env.PANEL_RUNTIME_MAX_APPS || 100);
+// Free hosts wipe the local disk on restart. With this on, the clone token is
+// kept in the state file so a restart can re-clone and rebuild without help.
+const KEEP_GIT_TOKEN = process.env.PANEL_RUNTIME_KEEP_GIT_TOKEN === '1';
 const LOG_LIMIT = 500;
 const MAX_OUTPUT_FILES = Number(process.env.PANEL_RUNTIME_MAX_FILES || 5000);
 const MAX_OUTPUT_FILE_BYTES = Number(process.env.PANEL_RUNTIME_MAX_FILE_BYTES || 25 * 1024 * 1024);
@@ -327,6 +330,8 @@ function tcpPing(port, host = '127.0.0.1', timeoutMs = 800) {
 // -------------------------------------------------------- callbacks & logs
 
 async function postCallback(job, payload) {
+  // A job replayed after a restart has no control plane waiting for it.
+  if (!job.callbackUrl || !job.callbackToken || String(job.callbackUrl).startsWith('restore:')) return null;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const res = await fetch(job.callbackUrl, {
@@ -479,7 +484,8 @@ function saveState(app) {
       startedAt: app.startedAt,
       port: app.port,
       savedAt: Date.now(),
-      running: app.status === 'running' || app.status === 'starting'
+      running: app.status === 'running' || app.status === 'starting',
+      ...(KEEP_GIT_TOKEN && gitToken ? { gitToken } : {})
     };
     const file = stateFile(app.id);
     const tmp = `${file}.tmp`;
@@ -745,7 +751,7 @@ async function restoreApps() {
     } catch {
       continue;
     }
-    if (!rec || !rec.running || !rec.job || apps.has(id)) {
+    if (!rec || !rec.job || apps.has(id)) {
       removeState(id);
       continue;
     }
@@ -757,6 +763,24 @@ async function restoreApps() {
     const dir = path.join(APPS_DIR, id);
     const workDir = path.resolve(dir, String(job.rootDirectory || '.').trim() || '.');
     if (!fs.existsSync(dir) || !fs.existsSync(workDir)) {
+      // The disk was wiped (a restart or spin-down on a free host). Replay the
+      // saved job when the clone token is still held, so the application comes
+      // back on its own instead of staying down until someone redeploys it.
+      if (!rec.running || !job.gitURL || !rec.gitToken) {
+        removeState(id);
+        continue;
+      }
+      console.log(`[runtime] local files lost — rebuilding ${id} from the saved job`);
+      await buildAndStart({
+        ...job,
+        gitToken: rec.gitToken,
+        restore: true,
+        callbackUrl: 'restore:local',
+        callbackToken: 'restore'
+      });
+      continue;
+    }
+    if (!rec.running) {
       removeState(id);
       continue;
     }
@@ -828,7 +852,9 @@ async function buildAndStart(job) {
 
   try {
     if (!job.gitURL) throw new Error('gitURL is required');
-    if (!job.callbackUrl || !job.callbackToken) throw new Error('callbackUrl and callbackToken are required');
+    if (!job.restore && (!job.callbackUrl || !job.callbackToken)) {
+      throw new Error('callbackUrl and callbackToken are required');
+    }
 
     app.status = 'building';
     pushLog(app, `Preparing ${job.projectSlug || job.slug || id} (${job.framework || 'node'}, ${mode === 'static' ? 'static build' : 'server'}, branch ${job.gitBranch || 'main'})`);
