@@ -1222,6 +1222,20 @@ const HOP_BY_HOP = new Set([
   'upgrade'
 ]);
 
+// The serve plane replaces Authorization with the runtime token so this host
+// can authenticate the call. The client's own Authorization header travels in
+// x-panel-client-authorization and is restored here, before the application
+// sees the request. Without it the runtime token must never reach the app.
+const CLIENT_AUTH_HEADER = 'x-panel-client-authorization';
+
+function applyClientAuthorization(headers) {
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === CLIENT_AUTH_HEADER);
+  const client = key !== undefined ? headers[key] : undefined;
+  if (key !== undefined) delete headers[key];
+  if (client !== undefined) headers.authorization = client;
+  else delete headers.authorization;
+}
+
 function proxyRequest(req, res, app, restWithSearch) {
   if (!app || app.status !== 'running' || !app.port) {
     return sendJson(res, 502, { error: 'No running application for this deployment' });
@@ -1229,6 +1243,7 @@ function proxyRequest(req, res, app, restWithSearch) {
   const targetPath = restWithSearch.startsWith('/') ? restWithSearch : `/${restWithSearch}`;
   const headers = { ...req.headers };
   for (const name of HOP_BY_HOP) delete headers[name];
+  applyClientAuthorization(headers);
   const publicHost = req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${app.port}`;
   headers.host = publicHost;
   headers['x-forwarded-host'] = publicHost;
@@ -1291,12 +1306,23 @@ function handleUpgrade(req, socket, head) {
     const search = new URL(req.url, 'http://runtime.local').search;
     const rest = (match[2] || '/') + search;
     let headText = `${req.method} ${rest} HTTP/1.1\r\n`;
+    const clientAuth = req.headers[CLIENT_AUTH_HEADER];
+    let wroteAuth = false;
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const key = req.rawHeaders[i];
       const value = req.rawHeaders[i + 1];
       if (/^(proxy-|connection$|upgrade$|keep-alive$)/i.test(key)) continue;
+      if (key.toLowerCase() === CLIENT_AUTH_HEADER) continue;
+      if (key.toLowerCase() === 'authorization') {
+        if (clientAuth !== undefined) {
+          headText += `Authorization: ${clientAuth}\r\n`;
+          wroteAuth = true;
+        }
+        continue;
+      }
       headText += `${key}: ${value}\r\n`;
     }
+    if (!wroteAuth && clientAuth !== undefined) headText += `Authorization: ${clientAuth}\r\n`;
     headText += `Connection: Upgrade\r\nUpgrade: ${req.headers.upgrade || 'websocket'}\r\n\r\n`;
     target.write(headText);
     if (head && head.length) target.write(head);
