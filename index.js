@@ -1333,6 +1333,86 @@ function handleUpgrade(req, socket, head) {
   socket.on('error', () => target.destroy());
 }
 
+
+// ------------------------------------------------------------------ memory
+
+function readTextFile(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function readBytes(file) {
+  const text = readTextFile(file);
+  if (text === null) return null;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed === 'max') return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Resident memory now: the container's cgroup, the host process, and each app's process group. */
+function readMemory() {
+  const meminfo = readTextFile('/proc/meminfo') || '';
+  const pick = (key) => {
+    const m = meminfo.match(new RegExp(`^${key}:\\s+(\\d+)\\s+kB`, 'm'));
+    return m ? Number(m[1]) * 1024 : null;
+  };
+  const processes = new Map();
+  let entries = [];
+  try {
+    entries = fs.readdirSync('/proc');
+  } catch {
+    entries = [];
+  }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const stat = readTextFile(`/proc/${name}/stat`);
+    if (!stat) continue;
+    const close = stat.lastIndexOf(')');
+    if (close < 0) continue;
+    const fields = stat.slice(close + 2).trim().split(/\s+/);
+    const ppid = Number(fields[1]);
+    const pgrp = Number(fields[2]);
+    let rssBytes = 0;
+    const statm = readTextFile(`/proc/${name}/statm`);
+    const pages = statm ? Number(statm.trim().split(/\s+/)[1]) : NaN;
+    if (Number.isFinite(pages)) rssBytes = pages * 4096;
+    processes.set(Number(name), { ppid, pgrp, rssBytes });
+  }
+  const perApp = [...apps.values()].map((app) => {
+    const pid = app.pid || null;
+    let rssBytes = 0;
+    let count = 0;
+    if (pid) {
+      for (const [p, info] of processes) {
+        if (p === pid || info.pgrp === pid) {
+          rssBytes += info.rssBytes;
+          count++;
+        }
+      }
+    }
+    return { slug: app.slug, status: app.status, pid, rssBytes, processes: count };
+  });
+  const appsRssBytes = perApp.reduce((sum, a) => sum + a.rssBytes, 0);
+  const containerUsedBytes = readBytes('/sys/fs/cgroup/memory.current') ?? readBytes('/sys/fs/cgroup/memory/memory.usage_in_bytes');
+  const containerLimitBytes = readBytes('/sys/fs/cgroup/memory.max') ?? readBytes('/sys/fs/cgroup/memory/memory.limit_in_bytes');
+  const hostRssBytes = process.memoryUsage().rss;
+  return {
+    containerUsedBytes,
+    containerLimitBytes,
+    memTotalBytes: pick('MemTotal'),
+    memAvailableBytes: pick('MemAvailable'),
+    hostRssBytes,
+    appsRssBytes,
+    otherBytes: containerUsedBytes === null ? null : Math.max(0, containerUsedBytes - appsRssBytes),
+    heapCapMb: Number(process.env.PANEL_RUNTIME_NODE_HEAP_MB || 0) || null,
+    apps: perApp
+  };
+}
+
 // ------------------------------------------------------------------- server
 
 const server = http.createServer(async (req, res) => {
@@ -1348,7 +1428,8 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       version: 1,
-      apps: [...apps.values()].map((a) => ({ id: a.id, slug: a.slug, status: a.status }))
+      apps: [...apps.values()].map((a) => ({ id: a.id, slug: a.slug, status: a.status })),
+      memory: readMemory()
     });
   }
 
