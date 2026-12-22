@@ -1173,6 +1173,10 @@ function proxyRequest(req, res, app, restWithSearch) {
   headers['x-forwarded-proto'] = req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http');
   headers['x-forwarded-for'] = [req.headers['x-forwarded-for'], req.socket.remoteAddress].filter(Boolean).join(', ');
   headers['x-panel-deployment'] = app.slug || app.id;
+  // Tell the application it is reached through the Panel proxy. A platform
+  // application (AutoCompute itself) then serves its console on the public
+  // hostname instead of routing that hostname back into the serve plane.
+  headers['x-panel-proxy'] = 'panel-runtime';
 
   const proxyReq = http.request(
     {
@@ -1187,6 +1191,7 @@ function proxyRequest(req, res, app, restWithSearch) {
       for (const [k, v] of Object.entries(proxyRes.headers)) {
         if (v === undefined) continue;
         if (HOP_BY_HOP.has(k.toLowerCase())) continue;
+        if (k.toLowerCase().startsWith('x-middleware-')) continue;
         outHeaders[k] = v;
       }
       outHeaders['x-panel-deployment'] = app.slug || app.id;
