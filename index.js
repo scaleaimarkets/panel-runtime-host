@@ -778,6 +778,16 @@ async function launchProcess(app, workDir, env, job) {
     NODE_ENV: 'production',
     PYTHONUNBUFFERED: '1'
   };
+  // On a small host several Node applications share one memory limit. Cap each
+  // application's V8 heap when the operator asks for it (PANEL_RUNTIME_NODE_HEAP_MB)
+  // so one app cannot exhaust the host and get the others killed.
+  const heapMb = Number(process.env.PANEL_RUNTIME_NODE_HEAP_MB || 0);
+  if (heapMb > 0) {
+    const flag = `--max-old-space-size=${Math.floor(heapMb)}`;
+    startEnv.NODE_OPTIONS = String(startEnv.NODE_OPTIONS || env.NODE_OPTIONS || '').includes('--max-old-space-size')
+      ? String(startEnv.NODE_OPTIONS || env.NODE_OPTIONS || '')
+      : `${String(startEnv.NODE_OPTIONS || env.NODE_OPTIONS || '').trim()} ${flag}`.trim();
+  }
   pushLog(app, `$ ${startCommand} (port ${port})`);
   if (app.streaming) await flushLogs(app);
 
