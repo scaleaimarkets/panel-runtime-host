@@ -868,14 +868,34 @@ async function buildAndStart(job) {
     const branch = String(job.gitBranch || 'main');
     const safeUrl = String(job.gitURL).replace(/(https?:\/\/)[^/@]*@/, '$1');
     pushLog(app, `$ git clone ${safeUrl} (${branch})`);
-    const cloneArgs = [];
+    const clonePrefix = [];
     if (job.gitToken) {
       const basic = Buffer.from(`panel-runtime:${job.gitToken}`).toString('base64');
-      cloneArgs.push('-c', `http.extraHeader=Authorization: Basic ${basic}`);
+      clonePrefix.push('-c', `http.extraHeader=Authorization: Basic ${basic}`);
     }
-    cloneArgs.push('clone', '--depth', '1', '--branch', branch, String(job.gitURL), app.dir);
     const cloneEnv = { ...baseEnv(), GIT_TERMINAL_PROMPT: '0' };
-    const clone = await runCommand(app, 'git', cloneArgs, APPS_DIR, cloneEnv, Math.min(BUILD_TIMEOUT_MS, 120000));
+    let clone = await runCommand(
+      app,
+      'git',
+      [...clonePrefix, 'clone', '--depth', '1', '--branch', branch, String(job.gitURL), app.dir],
+      APPS_DIR,
+      cloneEnv,
+      Math.min(BUILD_TIMEOUT_MS, 120000)
+    );
+    if (clone.code !== 0) {
+      // Some hosts (AutoCompute's built-in CodeGraph) do not serve shallow clones.
+      pushLog(app, `Shallow clone failed (${clone.error || `exit ${clone.code}`}) — retrying a full clone`, 'warn');
+      fs.rmSync(app.dir, { recursive: true, force: true });
+      fs.mkdirSync(app.dir, { recursive: true });
+      clone = await runCommand(
+        app,
+        'git',
+        [...clonePrefix, 'clone', '--single-branch', '--branch', branch, String(job.gitURL), app.dir],
+        APPS_DIR,
+        cloneEnv,
+        Math.min(BUILD_TIMEOUT_MS, 180000)
+      );
+    }
     if (clone.code !== 0) throw new Error(clone.error || `git clone failed (exit ${clone.code})`);
 
     // ---------------------------------------------------------- work directory
