@@ -48,6 +48,9 @@ const KEEP_GIT_TOKEN = process.env.PANEL_RUNTIME_KEEP_GIT_TOKEN === '1';
 // Durable deployment state (CosmoBase REST URL + service key). Optional.
 const STATE_STORE_URL = String(process.env.PANEL_RUNTIME_STATE_URL || '').replace(/\/+$/, '');
 const STATE_STORE_KEY = String(process.env.PANEL_RUNTIME_STATE_KEY || '');
+// Table that holds the saved deployments. A second runtime host uses its own
+// table so two hosts never restore the same applications.
+const STATE_STORE_TABLE = String(process.env.PANEL_RUNTIME_STATE_TABLE || 'panel_runtime_state').replace(/[^a-zA-Z0-9_]/g, '') || 'panel_runtime_state';
 const LOG_LIMIT = 500;
 const MAX_OUTPUT_FILES = Number(process.env.PANEL_RUNTIME_MAX_FILES || 5000);
 const MAX_OUTPUT_FILE_BYTES = Number(process.env.PANEL_RUNTIME_MAX_FILE_BYTES || 25 * 1024 * 1024);
@@ -475,7 +478,7 @@ function failApp(app, message) {
 //
 // Free hosts wipe the local disk on restart and spin-down. When a CosmoBase REST
 // URL and service key are configured, each deployment's state is also written to
-// the panel_runtime_state table, and restoreApps() brings apps back from there.
+// the panel_runtime_state table (or PANEL_RUNTIME_STATE_TABLE), and restoreApps() brings apps back from there.
 
 function stateStoreOn() {
   return Boolean(STATE_STORE_URL && STATE_STORE_KEY);
@@ -493,7 +496,7 @@ function stateStoreHeaders(extra = {}) {
 async function remoteSaveState(rec) {
   if (!stateStoreOn()) return;
   try {
-    const res = await fetch(`${STATE_STORE_URL}/panel_runtime_state?on_conflict=id`, {
+    const res = await fetch(`${STATE_STORE_URL}/${STATE_STORE_TABLE}?on_conflict=id`, {
       method: 'POST',
       headers: stateStoreHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
       body: JSON.stringify({
@@ -515,7 +518,7 @@ async function remoteSaveState(rec) {
 async function remoteDeleteState(id) {
   if (!stateStoreOn()) return;
   try {
-    await fetch(`${STATE_STORE_URL}/panel_runtime_state?id=eq.${encodeURIComponent(id)}`, {
+    await fetch(`${STATE_STORE_URL}/${STATE_STORE_TABLE}?id=eq.${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: stateStoreHeaders(),
       signal: AbortSignal.timeout(10000)
@@ -530,7 +533,7 @@ async function remoteLoadStates() {
   if (!stateStoreOn()) return [];
   for (let attempt = 0; attempt < 8; attempt++) {
     try {
-      const res = await fetch(`${STATE_STORE_URL}/panel_runtime_state?select=*`, {
+      const res = await fetch(`${STATE_STORE_URL}/${STATE_STORE_TABLE}?select=*`, {
         headers: stateStoreHeaders(),
         cache: 'no-store',
         signal: AbortSignal.timeout(30000)
