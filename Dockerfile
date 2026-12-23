@@ -5,8 +5,9 @@
 FROM node:22-bookworm-slim
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git ca-certificates curl bash \
+  && apt-get install -y --no-install-recommends git ca-certificates curl bash libsqlite3-0 \
   && rm -rf /var/lib/apt/lists/*
+# libsqlite3-0: the bundled NSS in @sparticuz/chromium loads libsqlite3.so.0 for its cert database.
 
 WORKDIR /app
 COPY package.json index.js ./
