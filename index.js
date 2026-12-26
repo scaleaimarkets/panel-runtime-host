@@ -493,39 +493,62 @@ function stateStoreHeaders(extra = {}) {
   };
 }
 
-async function remoteSaveState(rec) {
+// The store sleeps on a free host and answers 502 or 503 while it wakes. A save that is given up on brings the
+// previous version of an app back after the next restart, so keep trying. Only the latest change to an app counts.
+const STATE_STORE_RETRY_MS = Number(process.env.PANEL_RUNTIME_STATE_RETRY_MS ?? 5000);
+const latestChange = new Map();
+
+async function changeState(id, what, request) {
   if (!stateStoreOn()) return;
-  try {
-    const res = await fetch(`${STATE_STORE_URL}/${STATE_STORE_TABLE}?on_conflict=id`, {
-      method: 'POST',
-      headers: stateStoreHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
-      body: JSON.stringify({
-        id: rec.id,
-        job: rec.job,
-        running: rec.running,
-        port: rec.port,
-        git_token: rec.gitToken || null,
-        saved_at: rec.savedAt
-      }),
-      signal: AbortSignal.timeout(10000)
-    });
-    if (!res.ok) console.error(`[runtime] state store save: HTTP ${res.status}`);
-  } catch (err) {
-    console.error(`[runtime] state store save failed: ${err.message}`);
+  const mine = Symbol(id);
+  latestChange.set(id, mine);
+  for (let attempt = 1; latestChange.get(id) === mine; attempt++) {
+    let problem;
+    try {
+      const res = await request();
+      if (res.ok) break;
+      problem = `HTTP ${res.status}`;
+      // Anything else is a refusal that will not change by asking again.
+      if (res.status < 500 && res.status !== 429 && res.status !== 408) attempt = Infinity;
+    } catch (err) {
+      problem = err.message;
+    }
+    if (attempt >= 30) {
+      console.error(`[runtime] state store ${what} failed for ${id}: ${problem}`);
+      break;
+    }
+    await sleep(Math.min(STATE_STORE_RETRY_MS * attempt, 30000));
   }
+  if (latestChange.get(id) === mine) latestChange.delete(id);
 }
 
-async function remoteDeleteState(id) {
-  if (!stateStoreOn()) return;
-  try {
-    await fetch(`${STATE_STORE_URL}/${STATE_STORE_TABLE}?id=eq.${encodeURIComponent(id)}`, {
+function remoteSaveState(rec) {
+  const body = JSON.stringify({
+    id: rec.id,
+    job: rec.job,
+    running: rec.running,
+    port: rec.port,
+    git_token: rec.gitToken || null,
+    saved_at: rec.savedAt
+  });
+  return changeState(rec.id, 'save', () =>
+    fetch(`${STATE_STORE_URL}/${STATE_STORE_TABLE}?on_conflict=id`, {
+      method: 'POST',
+      headers: stateStoreHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+      body,
+      signal: AbortSignal.timeout(10000)
+    })
+  );
+}
+
+function remoteDeleteState(id) {
+  return changeState(id, 'delete', () =>
+    fetch(`${STATE_STORE_URL}/${STATE_STORE_TABLE}?id=eq.${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: stateStoreHeaders(),
       signal: AbortSignal.timeout(10000)
-    });
-  } catch {
-    /* best effort */
-  }
+    })
+  );
 }
 
 // On a cold start the REST service behind the gateway may still be waking up.
@@ -558,7 +581,8 @@ function stateFile(id) {
 /** Persist the last deployment for this project so a restart can resume it. */
 function saveState(app) {
   try {
-    if (!app || !app.job) return;
+    // A replaced deployment still reports its process ending. That must not bring its record back.
+    if (!app || !app.job || app.retired) return;
     const { callbackToken, gitToken, ...safeJob } = app.job;
     const rec = {
       id: app.id,
@@ -596,6 +620,7 @@ function pruneOldDeployments(current) {
     if (id === current.id) continue;
     if (!other.job || other.job.projectId !== current.job.projectId) continue;
     if (other.status === 'running' || other.status === 'starting' || other.status === 'building') continue;
+    other.retired = true;
     apps.delete(id);
     removeState(id);
     setTimeout(() => {
@@ -614,6 +639,7 @@ function retireOtherDeployments(current) {
   for (const [id, other] of [...apps.entries()]) {
     if (id === current.id) continue;
     if (!other.job || other.job.projectId !== current.job.projectId) continue;
+    other.retired = true;
     try {
       stopProcess(other);
     } catch {
@@ -914,7 +940,9 @@ async function restoreApps() {
     } catch {
       continue;
     }
-    if (!rec || !rec.job || apps.has(id)) {
+    // Deployed again while this host was starting: that copy owns the record now.
+    if (apps.has(id)) continue;
+    if (!rec || !rec.job) {
       removeState(id);
       continue;
     }
@@ -982,8 +1010,18 @@ async function restoreApps() {
   }
 }
 
+/** A fresh deployment of the same project that arrived while this host was still bringing old ones back. */
+function replacedWhileRestoring(id, projectId) {
+  return [...apps.values()].some((a) => a.id !== id && a.job && !a.job.restore && a.job.callbackUrl && a.job.projectId === projectId && a.status !== 'error');
+}
+
 async function buildAndStart(job) {
   const id = safeId(job.deploymentId);
+  if (job.restore && replacedWhileRestoring(id, job.projectId)) {
+    console.log(`[runtime] not restoring ${id}: a newer deployment of the project is here`);
+    removeState(id);
+    return null;
+  }
   const previous = apps.get(id);
   if (previous) {
     stopProcess(previous);

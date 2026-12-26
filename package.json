@@ -5,7 +5,8 @@
   "description": "Self-hosted AutoCompute Panel runtime host (patched: resumes deployments after restart, optional outbound heartbeat).",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test test/state-store.test.mjs"
   },
   "engines": {
     "node": ">=20"
