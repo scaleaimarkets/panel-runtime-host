@@ -55,3 +55,14 @@ The `Dockerfile` here is the upstream one with the patched `index.js` and
   them together use more. `PANEL_RUNTIME_BUILD_APPS_MEMORY_MB` is the lower limit applied before a build.
 - **Builds take turns**: one at a time per host.
 - **Disk**: put `PANEL_RUNTIME_ROOT` on a persistent disk and a restart answers from it, with no rebuild.
+
+## A built site with `api/` functions
+
+`adapters/vercel-app.cjs` serves a built frontend and its Vercel-style `api/` directory from one process, following
+the project's `vercel.json` (headers, redirects, rewrites). Use it as the start command of a `node` project:
+
+```
+node .panel-runtime/vercel-app.cjs
+```
+
+Deploying such a project as static files loses every API call, sign-in included.
