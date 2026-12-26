@@ -9,7 +9,7 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 # pnpm: many repositories carry a pnpm-lock.yaml and the host resolves the
 # package manager from the lockfile. Without it those installs fail (exit 127).
-RUN npm install -g pnpm@10 && npm cache clean --force
+RUN npm install -g pnpm@10 esbuild@0.25.0 && npm cache clean --force
 # libsqlite3-0: the bundled NSS in @sparticuz/chromium loads libsqlite3.so.0 for its cert database.
 
 WORKDIR /app

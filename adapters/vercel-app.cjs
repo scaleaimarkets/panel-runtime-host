@@ -10,7 +10,7 @@
  *
  *   PANEL_STATIC_DIR   the built frontend; default: vercel.json outputDirectory, then dist, build, out, public
  *
- * TypeScript functions are compiled once with the project's own esbuild (Vite brings it) and kept on disk.
+ * TypeScript functions are compiled once with esbuild (the project's, or the host's) and kept on disk.
  * Functions get Vercel's request helpers: req.query, req.cookies, req.body, res.status(), res.json(), res.send(),
  * res.redirect(). Web handlers (export GET/POST/fetch, taking a Request) work too.
  */
@@ -152,10 +152,11 @@ function compileFunctions() {
   if (!fs.existsSync(done)) {
     const from = createRequire(path.join(ROOT, 'package.json'));
     let esbuild;
-    try { esbuild = from('esbuild'); } catch {
-      // Vite depends on esbuild; a strict package manager only lets Vite itself see it.
-      esbuild = createRequire(from.resolve('vite/package.json'))('esbuild');
-    }
+    // The project's own copy, then the one its Vite brings (a strict package manager only lets Vite see it), then
+    // the host's: Vite 8 no longer depends on esbuild.
+    const places = [() => from('esbuild'), () => createRequire(from.resolve('vite/package.json'))('esbuild'), () => require(process.env.PANEL_ESBUILD || '/usr/local/lib/node_modules/esbuild')];
+    for (const place of places) { try { esbuild = place(); break; } catch { /* next */ } }
+    if (!esbuild) throw new Error('No esbuild was found to compile the TypeScript functions');
     fs.rmSync(OUT, { recursive: true, force: true });
     esbuild.buildSync({ absWorkingDir: ROOT, entryPoints: ts.map((f) => `api/${f.rel}`), outdir: OUT, outbase: 'api', bundle: true, splitting: true, format: 'esm', platform: 'node', target: 'node20', packages: 'external', outExtension: { '.js': '.mjs' }, sourcemap: 'inline', logLevel: 'warning', loader: { '.node': 'copy' } });
     fs.writeFileSync(done, '');
