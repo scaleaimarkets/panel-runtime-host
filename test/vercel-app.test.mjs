@@ -27,7 +27,7 @@ test('serves files, functions, helpers, web handlers, raw bodies and rewrites', 
   put('package.json', '{"type":"module"}');
   put('secret.txt', 'no');
   put('dist/index.html', '<h1>home</h1>'); put('dist/assets/app-Ab12Cd34.js', '0123456789');
-  put('vercel.json', JSON.stringify({ outputDirectory: 'dist', headers: [{ source: '/(.*)', headers: [{ key: 'X-Frame-Options', value: 'DENY' }] }], redirects: [{ source: '/old/:id', destination: '/new/:id' }], rewrites: [{ source: '/v1/:path*', destination: '/api?p=:path*' }, { source: '/((?!api/).*)', destination: '/index.html' }] }));
+  put('vercel.json', JSON.stringify({ outputDirectory: 'dist', headers: [{ source: '/(.*)', headers: [{ key: 'X-Frame-Options', value: 'DENY' }] }], redirects: [{ source: '/old/:id', destination: '/new/:id' }], rewrites: [{ source: '/named/(.*)', destination: '/api/index' }, { source: '/file', destination: '/api/echo.js' }, { source: '/v1/:path*', destination: '/api?p=:path*' }, { source: '/((?!api/).*)', destination: '/index.html' }] }));
   put('api/index.js', 'export default (q, r) => r.json({ url: q.url, query: q.query })');
   put('api/echo.js', 'export default (q, r) => r.status(201).json({ body: q.body, cookie: q.cookies.a })');
   put('api/raw.js', 'export default async (q, r) => { let s = ""; for await (const c of q) s += c; r.send(s) }');
@@ -52,6 +52,8 @@ test('serves files, functions, helpers, web handlers, raw bodies and rewrites', 
     assert.equal((await go('/api/web')).status, 405);
     assert.deepEqual(await (await go('/api/item/5?q=1')).json(), { q: '1', id: '5' });
     assert.deepEqual(await (await go('/v1/a/b?z=1')).json(), { url: '/v1/a/b?z=1&p=a%2Fb', query: { z: '1', p: 'a/b' } });
+    assert.equal((await (await go('/named/x')).json()).url, '/named/x', 'a rewrite to /api/index reaches api/index.js');
+    assert.equal((await go('/file', { method: 'POST' })).status, 201, 'a rewrite may name the file with its extension');
     r = await go('/api/boom'); assert.equal(r.status, 500); assert.doesNotMatch(await r.text(), /secret/);
     assert.equal((await go('/api/_lib/x')).status, 404, 'files starting with _ are not functions');
     for (const u of ['/..%2fsecret.txt', '/%2e%2e/secret.txt', '/.env']) assert.notEqual(await (await go(u)).text(), 'no');

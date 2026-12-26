@@ -129,7 +129,9 @@ const FUNCTIONS = walk(path.join(ROOT, 'api')).map((rel) => {
     if ((m = /^\[(.+)\]$/.exec(s))) { names.push(m[1]); return '([^/]+)'; }
     return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }).join('/');
-  return { rel, route, names, re: new RegExp(`^${re}/?$`), catchAll: /\(\.\+\)/.test(re) };
+  // A rewrite may name the file itself: /api/index, /api/index.js or /api/main.ts.
+  const file = /(^|\/)index\.\w+$/.test(rel) ? '(?:/index(?:\\.[cm]?[jt]sx?)?)?' : names.length ? '' : '(?:\\.[cm]?[jt]sx?)?';
+  return { rel, route, names, re: new RegExp(`^${re}${file}/?$`), catchAll: /\(\.\+\)/.test(re) };
 }).sort((a, b) => a.names.length - b.names.length || Number(a.catchAll) - Number(b.catchAll) || b.route.length - a.route.length);
 
 function findFunction(pathname, dynamic) {
