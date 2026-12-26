@@ -49,7 +49,7 @@ ENV PATH="/usr/local/go/bin:/usr/local/bun/bin:/usr/local/cargo/bin:/usr/local/w
     PANEL_RUNTIME_ROOT=/var/lib/panel-runtime
 
 WORKDIR /app
-COPY index.js package.json ./
+COPY index.js cron.js package.json ./
 COPY adapters ./adapters
 
 RUN mkdir -p /var/lib/panel-runtime

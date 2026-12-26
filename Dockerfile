@@ -13,7 +13,7 @@ RUN npm install -g pnpm@10 && npm cache clean --force
 # libsqlite3-0: the bundled NSS in @sparticuz/chromium loads libsqlite3.so.0 for its cert database.
 
 WORKDIR /app
-COPY package.json index.js ./
+COPY package.json index.js cron.js ./
 COPY adapters ./adapters
 
 ENV NODE_ENV=production \

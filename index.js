@@ -33,6 +33,7 @@ const path = require('path');
 const net = require('net');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
+const { createScheduler } = require('./cron.js');
 
 const PORT = Number(process.env.PORT || 9100);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -947,6 +948,59 @@ if (SLEEP_MS) {
   }, Math.min(30000, SLEEP_MS)).unref();
 }
 
+// ------------------------------------------------------- scheduled jobs
+
+const CRON_TIMEOUT_MS = Number(process.env.PANEL_RUNTIME_CRON_TIMEOUT_MS || 300000);
+
+/** The schedules in the application's vercel.json, when the project turned them on. */
+function cronJobs(app) {
+  const env = (app.job && app.job.env) || {};
+  if (String(env.PANEL_CRONS || '') !== '1' || !['running', 'sleeping'].includes(app.status)) return [];
+  if (!app.crons) {
+    try {
+      const dir = app.workDir || path.resolve(app.dir, String(app.job.rootDirectory || '.').trim() || '.');
+      const list = JSON.parse(fs.readFileSync(path.join(dir, 'vercel.json'), 'utf8')).crons;
+      app.crons = (Array.isArray(list) ? list : []).filter((c) => c && typeof c.path === 'string' && c.path.startsWith('/'));
+    } catch {
+      app.crons = [];
+    }
+  }
+  return app.crons;
+}
+
+async function callCron(app, job) {
+  if (app.status === 'sleeping' || app.waking) await wake(app);
+  if (app.status !== 'running') throw new Error('the application did not start');
+  app.inFlight = (app.inFlight || 0) + 1;
+  try {
+    const env = app.job.env || {};
+    const base = String(env.NEXT_PUBLIC_BASE_PATH || '').replace(/\/+$/, '');
+    const started = Date.now();
+    const res = await fetch(`http://127.0.0.1:${app.port}${base}${job.path}`, {
+      headers: { 'user-agent': 'vercel-cron/1.0', 'x-forwarded-proto': 'https', ...(env.CRON_SECRET ? { authorization: `Bearer ${env.CRON_SECRET}` } : {}) },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(CRON_TIMEOUT_MS)
+    });
+    await res.arrayBuffer();
+    app.cronRuns = { ...(app.cronRuns || {}), [job.path]: { at: new Date(started).toISOString(), status: res.status, ms: Date.now() - started } };
+    return `${res.status} in ${Date.now() - started} ms`;
+  } finally {
+    app.inFlight -= 1;
+    app.lastUsed = Date.now();
+  }
+}
+
+const scheduler = createScheduler({ apps: () => [...apps.values()], jobsOf: cronJobs, call: callCron, log: (m) => console.log(m), atOnce: Number(process.env.PANEL_RUNTIME_CRONS_AT_ONCE || 2) });
+{
+  let lastMinute = Math.floor(Date.now() / 60000);
+  setInterval(() => {
+    const minute = Math.floor(Date.now() / 60000);
+    if (minute === lastMinute) return;
+    lastMinute = minute;
+    scheduler.tick(new Date(minute * 60000));
+  }, 5000).unref();
+}
+
 // One build at a time: two at once run out of memory on a small host and take the running apps with them.
 let buildLine = Promise.resolve();
 function buildInTurn(work) {
@@ -1652,7 +1706,8 @@ const server = http.createServer(async (req, res) => {
         status: app.status,
         port: app.port,
         error: app.error,
-        startedAt: app.startedAt
+        startedAt: app.startedAt,
+        crons: cronJobs(app).map((c) => ({ path: c.path, schedule: c.schedule, last: (app.cronRuns || {})[c.path] || null }))
       });
     }
   }
