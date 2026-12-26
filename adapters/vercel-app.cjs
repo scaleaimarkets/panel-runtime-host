@@ -152,9 +152,9 @@ function compileFunctions() {
   if (!fs.existsSync(done)) {
     const from = createRequire(path.join(ROOT, 'package.json'));
     let esbuild;
-    // The project's own copy, then the one its Vite brings (a strict package manager only lets Vite see it), then
-    // the host's: Vite 8 no longer depends on esbuild.
-    const places = [() => from('esbuild'), () => createRequire(from.resolve('vite/package.json'))('esbuild'), () => require(process.env.PANEL_ESBUILD || '/usr/local/lib/node_modules/esbuild')];
+    // The host's copy first: a project may carry one too old for these options, or none (Vite 8). Then the project's,
+    // and the one its Vite brings, which a strict package manager only lets Vite see.
+    const places = [() => require(process.env.PANEL_ESBUILD || '/usr/local/lib/node_modules/esbuild'), () => from('esbuild'), () => createRequire(from.resolve('vite/package.json'))('esbuild')];
     for (const place of places) { try { esbuild = place(); break; } catch { /* next */ } }
     if (!esbuild) throw new Error('No esbuild was found to compile the TypeScript functions');
     fs.rmSync(OUT, { recursive: true, force: true });
