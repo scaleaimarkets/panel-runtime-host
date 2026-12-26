@@ -74,6 +74,15 @@ fs.mkdirSync(STATE_DIR, { recursive: true });
 const HEARTBEAT_URL = String(process.env.PANEL_RUNTIME_HEARTBEAT_URL || '').trim();
 const HEARTBEAT_MS = Math.max(30000, Number(process.env.PANEL_RUNTIME_HEARTBEAT_MS || 120000));
 
+// Many applications share one host. An application nobody has asked for in SLEEP_MS is stopped and kept
+// ready on disk; the next request starts it again and waits for it. 0 turns sleeping off. A project that runs
+// its own timers sets PANEL_ALWAYS_ON=1 and is never put to sleep.
+const SLEEP_MS = Math.max(0, Number(process.env.PANEL_RUNTIME_SLEEP_MS || 0));
+// Above this much application memory, the least recently used applications are put to sleep early. 0 = off.
+const APPS_MEMORY_MB = Math.max(0, Number(process.env.PANEL_RUNTIME_APPS_MEMORY_MB || 0));
+// A build needs more memory than running the result. While one runs, applications get at most this much.
+const BUILD_APPS_MEMORY_MB = Math.max(0, Number(process.env.PANEL_RUNTIME_BUILD_APPS_MEMORY_MB || 0));
+
 /** deploymentId -> app record */
 const apps = new Map();
 
@@ -591,7 +600,7 @@ function saveState(app) {
       startedAt: app.startedAt,
       port: app.port,
       savedAt: Date.now(),
-      running: app.status === 'running' || app.status === 'starting',
+      running: app.status === 'running' || app.status === 'starting' || app.status === 'sleeping',
       ...(KEEP_GIT_TOKEN && gitToken ? { gitToken } : {})
     };
     const file = stateFile(app.id);
@@ -619,7 +628,7 @@ function pruneOldDeployments(current) {
   for (const [id, other] of [...apps.entries()]) {
     if (id === current.id) continue;
     if (!other.job || other.job.projectId !== current.job.projectId) continue;
-    if (other.status === 'running' || other.status === 'starting' || other.status === 'building') continue;
+    if (other.status === 'running' || other.status === 'sleeping' || other.status === 'starting' || other.status === 'building') continue;
     other.retired = true;
     apps.delete(id);
     removeState(id);
@@ -822,6 +831,7 @@ async function launchProcess(app, workDir, env, job) {
 
   let exited = false;
   let exitDetail = null;
+  app.workDir = workDir;
   const child = spawn('bash', ['-lc', startCommand], {
     cwd: workDir,
     env: startEnv,
@@ -840,7 +850,9 @@ async function launchProcess(app, workDir, env, job) {
     exited = true;
     exitDetail = `exit ${code ?? signal}`;
     if (app.status === 'running' || app.status === 'starting') {
-      app.status = 'stopped';
+      const crashed = app.status === 'running';
+      // With sleeping on, the next request starts it again instead of finding it dead.
+      app.status = crashed && SLEEP_MS ? 'sleeping' : 'stopped';
       app.pid = null;
       pushLog(app, `Application exited (${exitDetail})`, 'warn');
       saveState(app);
@@ -867,9 +879,83 @@ async function launchProcess(app, workDir, env, job) {
   }
 
   app.status = 'running';
+  app.lastUsed = Date.now();
   pushLog(app, 'Application is running', 'success');
   saveState(app);
   return app;
+}
+
+// -------------------------------------------------------- sleep and wake
+
+function alwaysOn(app) {
+  return Boolean(app.job && app.job.env && String(app.job.env.PANEL_ALWAYS_ON || '') === '1');
+}
+
+function canSleep(app) {
+  return app.status === 'running' && app.mode !== 'static' && !app.container && !app.inFlight && !alwaysOn(app);
+}
+
+function putToSleep(app) {
+  app.status = 'sleeping';
+  stopProcess(app);
+  pushLog(app, 'Application is asleep; the next request starts it');
+}
+
+/** Start a sleeping application once, however many requests arrive for it at the same time. */
+function wake(app) {
+  if (app.waking) return app.waking;
+  app.waking = (async () => {
+    try {
+      const workDir = app.workDir || path.resolve(app.dir, String(app.job.rootDirectory || '.').trim() || '.');
+      makeRoom(APPS_MEMORY_MB, app);
+      await launchProcess(app, workDir, { ...baseEnv(), ...projectEnv(app.job.env) }, app.job);
+      return true;
+    } catch (err) {
+      const message = String((err && err.message) || err);
+      console.error(`[runtime] could not wake ${app.slug || app.id}: ${message}`);
+      stopProcess(app);
+      // Stay wakeable: the next request tries again.
+      app.status = 'sleeping';
+      app.error = message;
+      return false;
+    } finally {
+      app.waking = null;
+    }
+  })();
+  return app.waking;
+}
+
+/** Put the least recently used applications to sleep until the rest fit in limitMb. */
+function makeRoom(limitMb, except) {
+  if (!SLEEP_MS || !limitMb) return;
+  const memory = readMemory();
+  const rss = new Map(memory.apps.map((a) => [a.slug, a.rssBytes]));
+  let used = memory.appsRssBytes;
+  const idle = [...apps.values()].filter((a) => a !== except && canSleep(a)).sort((a, b) => (a.lastUsed || 0) - (b.lastUsed || 0));
+  while (used > limitMb * 1048576 && idle.length) {
+    const app = idle.shift();
+    used -= rss.get(app.slug) || 0;
+    putToSleep(app);
+  }
+}
+
+if (SLEEP_MS) {
+  setInterval(() => {
+    const cutoff = Date.now() - SLEEP_MS;
+    for (const app of apps.values()) if (canSleep(app) && (app.lastUsed || 0) < cutoff) putToSleep(app);
+    makeRoom(APPS_MEMORY_MB, null);
+  }, Math.min(30000, SLEEP_MS)).unref();
+}
+
+// One build at a time: two at once run out of memory on a small host and take the running apps with them.
+let buildLine = Promise.resolve();
+function buildInTurn(work) {
+  const turn = buildLine.then(() => {
+    makeRoom(BUILD_APPS_MEMORY_MB, null);
+    return work();
+  });
+  buildLine = turn.catch(() => {});
+  return turn;
 }
 
 // Bring the last deployment of each project back after a runtime-host restart.
@@ -995,6 +1081,12 @@ async function restoreApps() {
       error: null
     };
     apps.set(id, app);
+    if (SLEEP_MS && !alwaysOn(app)) {
+      // Everything is on disk: answer the first request instead of starting every application at boot.
+      app.status = 'sleeping';
+      app.workDir = workDir;
+      continue;
+    }
     try {
       installAdapters(workDir);
       const env = { ...baseEnv(), ...projectEnv(job.env) };
@@ -1015,7 +1107,11 @@ function replacedWhileRestoring(id, projectId) {
   return [...apps.values()].some((a) => a.id !== id && a.job && !a.job.restore && a.job.callbackUrl && a.job.projectId === projectId && a.status !== 'error');
 }
 
-async function buildAndStart(job) {
+function buildAndStart(job) {
+  return buildInTurn(() => buildAndStartNow(job));
+}
+
+async function buildAndStartNow(job) {
   const id = safeId(job.deploymentId);
   if (job.restore && replacedWhileRestoring(id, job.projectId)) {
     console.log(`[runtime] not restoring ${id}: a newer deployment of the project is here`);
@@ -1149,6 +1245,8 @@ async function buildAndStart(job) {
       const build = await runCommand(app, 'bash', ['-lc', buildCommand], workDir, env, BUILD_TIMEOUT_MS);
       await flushLogs(app);
       if (build.code !== 0) throw new Error(build.error || `Build step failed (exit ${build.code})`);
+      // Only the next build of this same checkout would use it, and every deployment is a new checkout.
+      fs.rmSync(path.join(workDir, '.next', 'cache'), { recursive: true, force: true });
     }
 
     // ---------------------------------------------------------------- static
@@ -1242,7 +1340,7 @@ function resolveStartCommand(app, workDir, requested) {
 function pruneApps(keepId) {
   if (apps.size <= MAX_APPS) return;
   const removable = [...apps.values()]
-    .filter((a) => a.id !== keepId && a.status !== 'running' && a.status !== 'starting' && a.status !== 'building')
+    .filter((a) => a.id !== keepId && a.status !== 'running' && a.status !== 'sleeping' && a.status !== 'starting' && a.status !== 'building')
     .sort((a, b) => a.startedAt - b.startedAt);
   while (apps.size > MAX_APPS && removable.length) {
     const old = removable.shift();
@@ -1277,10 +1375,17 @@ function applyClientAuthorization(headers) {
   else delete headers.authorization;
 }
 
-function proxyRequest(req, res, app, restWithSearch) {
+async function proxyRequest(req, res, app, restWithSearch) {
+  if (app && (app.status === 'sleeping' || app.waking)) await wake(app);
   if (!app || app.status !== 'running' || !app.port) {
     return sendJson(res, 502, { error: 'No running application for this deployment' });
   }
+  app.lastUsed = Date.now();
+  app.inFlight = (app.inFlight || 0) + 1;
+  res.once('close', () => {
+    app.inFlight -= 1;
+    app.lastUsed = Date.now();
+  });
   const targetPath = restWithSearch.startsWith('/') ? restWithSearch : `/${restWithSearch}`;
   const headers = { ...req.headers };
   for (const name of HOP_BY_HOP) delete headers[name];
@@ -1329,7 +1434,7 @@ function proxyRequest(req, res, app, restWithSearch) {
   req.pipe(proxyReq);
 }
 
-function handleUpgrade(req, socket, head) {
+async function handleUpgrade(req, socket, head) {
   let pathname;
   try {
     pathname = new URL(req.url, 'http://runtime.local').pathname;
@@ -1341,7 +1446,13 @@ function handleUpgrade(req, socket, head) {
   if (!match) return socket.destroy();
   if (!TOKEN || !authorised(req)) return socket.destroy();
   const app = apps.get(decodeURIComponent(match[1]));
+  if (app && (app.status === 'sleeping' || app.waking)) await wake(app);
   if (!app || app.status !== 'running' || !app.port) return socket.destroy();
+  app.inFlight = (app.inFlight || 0) + 1;
+  socket.once('close', () => {
+    app.inFlight -= 1;
+    app.lastUsed = Date.now();
+  });
 
   const target = net.connect(app.port, app.host || '127.0.0.1', () => {
     const search = new URL(req.url, 'http://runtime.local').search;
@@ -1498,7 +1609,11 @@ const server = http.createServer(async (req, res) => {
   const proxyMatch = pathname.match(/^\/proxy\/([^/]+)(\/.*)?$/);
   if (proxyMatch) {
     const app = apps.get(decodeURIComponent(proxyMatch[1]));
-    return proxyRequest(req, res, app, (proxyMatch[2] || '/') + url.search);
+    return proxyRequest(req, res, app, (proxyMatch[2] || '/') + url.search).catch((err) => {
+      console.error('[runtime] proxy failed:', err);
+      if (!res.headersSent) sendJson(res, 502, { error: 'The application is not responding' });
+      else res.destroy();
+    });
   }
 
   // ------------------------------------------------------ deployment state

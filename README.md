@@ -45,3 +45,13 @@ and runs the server (about 200 MB RSS).
 
 The `Dockerfile` here is the upstream one with the patched `index.js` and
 `adapters/`.
+
+## Many applications on one host
+
+- **Sleep and wake**: with `PANEL_RUNTIME_SLEEP_MS` set, an application nobody has asked for in that time is
+  stopped and kept on disk. The next request starts it and waits for it. A crashed application is started again
+  the same way. A project that runs its own timers sets `PANEL_ALWAYS_ON=1` and never sleeps.
+- **Memory**: `PANEL_RUNTIME_APPS_MEMORY_MB` puts the least recently used applications to sleep early when all of
+  them together use more. `PANEL_RUNTIME_BUILD_APPS_MEMORY_MB` is the lower limit applied before a build.
+- **Builds take turns**: one at a time per host.
+- **Disk**: put `PANEL_RUNTIME_ROOT` on a persistent disk and a restart answers from it, with no rebuild.
