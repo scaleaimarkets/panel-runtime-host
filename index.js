@@ -952,15 +952,26 @@ if (SLEEP_MS) {
 
 const CRON_TIMEOUT_MS = Number(process.env.PANEL_RUNTIME_CRON_TIMEOUT_MS || 300000);
 
-/** The schedules in the application's vercel.json, when the project turned them on. */
+// {"<project slug>": ["/api/cron/sync", ...]}: jobs to run without a project's own PANEL_CRONS, one by one. Jobs that
+// email people, charge cards or trade can so stay off while the rest of the application's jobs run.
+let HOST_CRONS = {};
+try {
+  HOST_CRONS = JSON.parse(process.env.PANEL_RUNTIME_CRONS || '{}');
+} catch (err) {
+  console.error(`[cron] PANEL_RUNTIME_CRONS is not valid JSON: ${err.message}`);
+}
+
+/** The schedules in the application's vercel.json that are turned on. */
 function cronJobs(app) {
   const env = (app.job && app.job.env) || {};
-  if (String(env.PANEL_CRONS || '') !== '1' || !['running', 'sleeping'].includes(app.status)) return [];
+  const listed = HOST_CRONS[app.job && app.job.projectSlug];
+  const all = String(env.PANEL_CRONS || '') === '1';
+  if ((!all && !Array.isArray(listed)) || !['running', 'sleeping'].includes(app.status)) return [];
   if (!app.crons) {
     try {
       const dir = app.workDir || path.resolve(app.dir, String(app.job.rootDirectory || '.').trim() || '.');
       const list = JSON.parse(fs.readFileSync(path.join(dir, 'vercel.json'), 'utf8')).crons;
-      app.crons = (Array.isArray(list) ? list : []).filter((c) => c && typeof c.path === 'string' && c.path.startsWith('/'));
+      app.crons = (Array.isArray(list) ? list : []).filter((c) => c && typeof c.path === 'string' && c.path.startsWith('/') && (all || listed.includes(c.path)));
     } catch {
       app.crons = [];
     }
