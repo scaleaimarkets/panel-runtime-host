@@ -26,7 +26,7 @@ test('a release replaces the live version only once it runs', async () => {
   await new Promise((r) => cb.listen(0, '127.0.0.1', r));
   const port = 23000 + (process.pid % 900);
   const data = join(root, 'data');
-  const start = () => spawn(process.execPath, ['index.js'], { stdio: 'ignore', env: { ...process.env, PORT: String(port), PANEL_RUNTIME_TOKEN: 'tok', PANEL_RUNTIME_ROOT: data, PANEL_RUNTIME_SLEEP_MS: '60000' } });
+  const start = () => spawn(process.execPath, ['index.js'], { stdio: 'ignore', env: { ...process.env, PORT: String(port), PANEL_RUNTIME_TOKEN: 'tok', PANEL_RUNTIME_ROOT: data, PANEL_RUNTIME_SLEEP_MS: '60000', PANEL_RUNTIME_FONT_RETRY_MS: '50' } });
   const h = { authorization: 'Bearer tok', 'content-type': 'application/json' };
   const base = `http://127.0.0.1:${port}`;
   const deploy = (project, id, more = {}) => fetch(`${base}/deployments`, { method: 'POST', headers: h, body: JSON.stringify({ deploymentId: id, projectId: project, projectSlug: project, deploymentSlug: id, gitURL: repo(id), gitBranch: 'main', framework: 'node', runtime: 'server', buildCommand: 'sleep 0.6', startCommand: 'node server.js', env: {}, callbackUrl: `http://127.0.0.1:${cb.address().port}/`, callbackToken: 't', ...more }) });
@@ -56,6 +56,13 @@ test('a release replaces the live version only once it runs', async () => {
     visiting = false; await second;
     assert.deepEqual([...new Set(seen)], ['web1', 'web4'], 'no request failed while the new version took over');
 
+    const tries = join(root, 'tries');
+    await deploy('font', 'font1', { buildCommand: `echo x >> ${tries}; [ $(wc -l < ${tries}) -ge 2 ] || { echo 'An error occurred in \`next/font\`.'; exit 1; }` });
+    assert.ok(await until(() => 'font1' in done)); assert.equal(done.font1, true, 'a build stopped by a font download is tried again');
+    const plain = join(root, 'plain');
+    await deploy('plain', 'plain1', { buildCommand: `echo x >> ${plain}; exit 1` });
+    assert.ok(await until(() => 'plain1' in done)); assert.equal(readFileSync(plain, 'utf8'), 'x\n', 'any other failure is reported at once');
+
     const on = { env: { PANEL_ALWAYS_ON: '1' } };
     await deploy('timer', 'timer1', on);
     assert.ok(await until(() => done.timer1));
@@ -69,5 +76,5 @@ test('a release replaces the live version only once it runs', async () => {
     const last = Math.max(...lines.filter(([n]) => n === 'timer1').map(([, t]) => Number(t)));
     const first = Math.min(...lines.filter(([n]) => n === 'timer3').map(([, t]) => Number(t)));
     assert.ok(first >= last, `the old timers stopped before the new ones began (${first - last} ms)`);
-  } finally { for (const id of ['web4', 'timer3', 'web1', 'timer1']) await fetch(`${base}/deployments/${id}/stop`, { method: 'POST', headers: h }).catch(() => {}); host.kill('SIGTERM'); cb.close(); }
+  } finally { for (const id of ['web4', 'font1', 'timer3', 'web1', 'timer1']) await fetch(`${base}/deployments/${id}/stop`, { method: 'POST', headers: h }).catch(() => {}); host.kill('SIGTERM'); cb.close(); }
 });

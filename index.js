@@ -1222,6 +1222,14 @@ function replacedWhileRestoring(id, projectId) {
   return [...apps.values()].some((a) => a.id !== id && a.job && !a.job.restore && a.job.callbackUrl && a.job.projectId === projectId && a.status !== 'error');
 }
 
+const FONT_RETRY_MS = Number(process.env.PANEL_RUNTIME_FONT_RETRY_MS ?? 15000);
+
+function fontDownloadFailed(app) {
+  const tail = app.logs.slice(-400).map((l) => String((l && l.message) || l)).join('\n');
+  const last = tail.slice(tail.lastIndexOf('Building again') + 1);
+  return /An error occurred in `?next\/font|Failed to fetch `?[^`\n]+`? from Google Fonts/.test(last);
+}
+
 function buildAndStart(job) {
   return buildInTurn(() => buildAndStartNow(job));
 }
@@ -1358,7 +1366,13 @@ async function buildAndStartNow(job) {
     const buildCommand = String(job.buildCommand || '').trim();
     if (buildCommand) {
       pushLog(app, `$ ${buildCommand}`);
-      const build = await runCommand(app, 'bash', ['-lc', buildCommand], workDir, env, BUILD_TIMEOUT_MS);
+      let build = await runCommand(app, 'bash', ['-lc', buildCommand], workDir, env, BUILD_TIMEOUT_MS);
+      // Google Fonts now and then answers in a form Next cannot read. The same build passes a little later.
+      for (let again = 1; build.code !== 0 && again <= 2 && fontDownloadFailed(app); again++) {
+        pushLog(app, 'The web fonts could not be downloaded. Building again', 'warn');
+        await sleep(FONT_RETRY_MS * again);
+        build = await runCommand(app, 'bash', ['-lc', buildCommand], workDir, env, BUILD_TIMEOUT_MS);
+      }
       await flushLogs(app);
       if (build.code !== 0) throw new Error(build.error || `Build step failed (exit ${build.code})`);
       // Only the next build of this same checkout would use it, and every deployment is a new checkout.
