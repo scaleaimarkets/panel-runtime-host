@@ -476,6 +476,11 @@ function stopProcess(app) {
   }, 4000).unref();
 }
 
+/** A newer release can arrive while this one is still being prepared. It must then never start. */
+function assertCurrent(app) {
+  if (app.retired) throw new Error('Replaced by a newer release before it started');
+}
+
 function failApp(app, message) {
   app.status = 'error';
   app.error = message;
@@ -623,13 +628,13 @@ function removeState(id) {
   void remoteDeleteState(id);
 }
 
-/** Drop older, stopped deployments of the same project (small disks). */
+/** Drop the project's failed and stopped deployments (small disks). A version that still answers is left alone. */
 function pruneOldDeployments(current) {
   if (!current || !current.job) return;
   for (const [id, other] of [...apps.entries()]) {
     if (id === current.id) continue;
     if (!other.job || other.job.projectId !== current.job.projectId) continue;
-    if (other.status === 'running' || other.status === 'sleeping' || other.status === 'starting' || other.status === 'building') continue;
+    if (other.status !== 'error' && other.status !== 'stopped') continue;
     other.retired = true;
     apps.delete(id);
     removeState(id);
@@ -643,6 +648,44 @@ function pruneOldDeployments(current) {
   }
 }
 
+// Requests can still name a deployment for a moment after its successor took over.
+const successors = new Map();
+
+function findApp(id) {
+  let at = id;
+  for (let hops = 0; hops < 20 && !apps.has(at) && successors.has(at); hops++) at = successors.get(at);
+  return apps.get(at);
+}
+
+/**
+ * The version that is live keeps answering while a new one is built and started; a failed build changes nothing.
+ * Two exceptions while the new one starts: the host runs no scheduled jobs for either, and an application that keeps
+ * its own timers (PANEL_ALWAYS_ON) is stopped first, because two of them would do the same work twice. Requests for
+ * it wait. The returned function ends the hand-over.
+ */
+async function beginHandover(current) {
+  const others = [...apps.values()].filter((a) => a !== current && a.job && a.job.projectId === current.job.projectId);
+  let done;
+  const settled = new Promise((resolve) => { done = resolve; });
+  const paused = others.filter((a) => a.status === 'running' && alwaysOn(a));
+  current.taking = true;
+  for (const other of others) other.handover = settled;
+  await Promise.all(paused.map((other) => {
+    const { child } = other;
+    const gone = child && child.exitCode === null && child.signalCode === null ? new Promise((resolve) => child.once('exit', resolve)) : null;
+    other.status = 'sleeping';
+    stopProcess(other);
+    return gone && Promise.race([gone, sleep(6000)]);
+  }));
+  return (succeeded) => {
+    current.taking = false;
+    for (const other of others) other.handover = null;
+    if (succeeded) retireOtherDeployments(current);
+    done();
+    if (!succeeded) for (const other of paused) void wake(other);
+  };
+}
+
 /** One project serves one deployment at a time: stop and forget all the others. */
 function retireOtherDeployments(current) {
   if (!current || !current.job) return;
@@ -650,6 +693,7 @@ function retireOtherDeployments(current) {
     if (id === current.id) continue;
     if (!other.job || other.job.projectId !== current.job.projectId) continue;
     other.retired = true;
+    successors.set(id, current.id);
     try {
       stopProcess(other);
     } catch {
@@ -833,6 +877,7 @@ async function launchProcess(app, workDir, env, job) {
   let exited = false;
   let exitDetail = null;
   app.workDir = workDir;
+  assertCurrent(app);
   const child = spawn('bash', ['-lc', startCommand], {
     cwd: workDir,
     env: startEnv,
@@ -879,6 +924,7 @@ async function launchProcess(app, workDir, env, job) {
     );
   }
 
+  assertCurrent(app);
   app.status = 'running';
   app.lastUsed = Date.now();
   pushLog(app, 'Application is running', 'success');
@@ -907,6 +953,8 @@ function wake(app) {
   if (app.waking) return app.waking;
   app.waking = (async () => {
     try {
+      if (app.handover) await app.handover;
+      if (app.retired) return false;
       const workDir = app.workDir || path.resolve(app.dir, String(app.job.rootDirectory || '.').trim() || '.');
       makeRoom(APPS_MEMORY_MB, app);
       await launchProcess(app, workDir, { ...baseEnv(), ...projectEnv(app.job.env) }, app.job);
@@ -966,7 +1014,7 @@ function cronJobs(app) {
   const env = (app.job && app.job.env) || {};
   const listed = HOST_CRONS[app.job && app.job.projectSlug];
   const all = String(env.PANEL_CRONS || '') === '1';
-  if ((!all && !Array.isArray(listed)) || !['running', 'sleeping'].includes(app.status)) return [];
+  if ((!all && !Array.isArray(listed)) || app.handover || app.taking || !['running', 'sleeping'].includes(app.status)) return [];
   if (!app.crons) {
     try {
       const dir = app.workDir || path.resolve(app.dir, String(app.job.rootDirectory || '.').trim() || '.');
@@ -1059,6 +1107,7 @@ async function restoreApps() {
   }
   // A project has one current deployment: restore only its newest record and
   // drop the older ones, so a restart never brings back a pile of old apps.
+  // A version that was live goes before a newer one that failed.
   {
     const newest = new Map();
     for (const rec of records) {
@@ -1066,7 +1115,8 @@ async function restoreApps() {
       if (!pid) continue;
       const ts = Number(rec.savedAt || rec.startedAt || 0);
       const prev = newest.get(pid);
-      if (!prev || ts > Number(prev.savedAt || prev.startedAt || 0)) newest.set(pid, rec);
+      const live = Number(Boolean(rec.running)) - Number(Boolean(prev && prev.running));
+      if (!prev || live > 0 || (live === 0 && ts > Number(prev.savedAt || prev.startedAt || 0))) newest.set(pid, rec);
     }
     const keep = new Set([...newest.values()].map((r) => String(r.id)));
     const kept = [];
@@ -1211,9 +1261,9 @@ async function buildAndStartNow(job) {
   };
   apps.set(id, app);
   pruneApps(id);
-  // The new deployment replaces the project's earlier one on this host.
-  retireOtherDeployments(app);
+  pruneOldDeployments(app);
 
+  let endHandover = null;
   try {
     if (!job.gitURL) throw new Error('gitURL is required');
     if (!job.restore && (!job.callbackUrl || !job.callbackToken)) {
@@ -1279,6 +1329,7 @@ async function buildAndStartNow(job) {
       app.status = 'running';
       pushLog(app, 'Application is running', 'success');
       await completeSuccess(app);
+      retireOtherDeployments(app);
       return app;
     }
 
@@ -1313,6 +1364,7 @@ async function buildAndStartNow(job) {
       // Only the next build of this same checkout would use it, and every deployment is a new checkout.
       fs.rmSync(path.join(workDir, '.next', 'cache'), { recursive: true, force: true });
     }
+    assertCurrent(app);
 
     // ---------------------------------------------------------------- static
     if (mode === 'static') {
@@ -1320,18 +1372,21 @@ async function buildAndStartNow(job) {
       app.status = 'ready';
       pushLog(app, 'Build complete', 'success');
       await completeSuccess(app);
+      retireOtherDeployments(app);
       return app;
     }
 
     // --------------------------------------------------------------- start
     installAdapters(workDir);
+    endHandover = await beginHandover(app);
     await launchProcess(app, workDir, env, job);
     await completeSuccess(app);
-    pruneOldDeployments(app);
+    endHandover(true);
     return app;
   } catch (err) {
     const message = String(err?.message || err);
     failApp(app, message);
+    if (endHandover) endHandover(false);
     await completeFailure(app, message);
     return app;
   }
@@ -1442,6 +1497,7 @@ function applyClientAuthorization(headers) {
 
 async function proxyRequest(req, res, app, restWithSearch) {
   if (app && (app.status === 'sleeping' || app.waking)) await wake(app);
+  if (app && app.retired) app = findApp(app.id); // replaced while this request waited
   if (!app || app.status !== 'running' || !app.port) {
     return sendJson(res, 502, { error: 'No running application for this deployment' });
   }
@@ -1510,8 +1566,9 @@ async function handleUpgrade(req, socket, head) {
   const match = pathname.match(/^\/proxy\/([^/]+)(\/.*)?$/);
   if (!match) return socket.destroy();
   if (!TOKEN || !authorised(req)) return socket.destroy();
-  const app = apps.get(decodeURIComponent(match[1]));
+  let app = findApp(decodeURIComponent(match[1]));
   if (app && (app.status === 'sleeping' || app.waking)) await wake(app);
+  if (app && app.retired) app = findApp(app.id); // replaced while this request waited
   if (!app || app.status !== 'running' || !app.port) return socket.destroy();
   app.inFlight = (app.inFlight || 0) + 1;
   socket.once('close', () => {
@@ -1673,7 +1730,7 @@ const server = http.createServer(async (req, res) => {
   // ---------------------------------------------------------------- proxy
   const proxyMatch = pathname.match(/^\/proxy\/([^/]+)(\/.*)?$/);
   if (proxyMatch) {
-    const app = apps.get(decodeURIComponent(proxyMatch[1]));
+    const app = findApp(decodeURIComponent(proxyMatch[1]));
     return proxyRequest(req, res, app, (proxyMatch[2] || '/') + url.search).catch((err) => {
       console.error('[runtime] proxy failed:', err);
       if (!res.headersSent) sendJson(res, 502, { error: 'The application is not responding' });
