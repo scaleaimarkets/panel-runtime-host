@@ -42,3 +42,13 @@ test('jobs of one minute start apart, and a long job rests as long as it ran', a
   now = 201_000; took = 1_000; await tick(); assert.equal(runs.length, 2, 'rested');
   now = 203_000; await tick(); assert.equal(runs.length, 3, 'a short job does not rest');
 });
+
+test('a pause starts nothing new, forgets what was waiting, and lets a running job finish', async () => {
+  const ran = []; let release; const gate = new Promise((r) => { release = r; });
+  const s = createScheduler({ apps: () => [{ slug: 'a' }], jobsOf: () => [{ path: '/1', schedule: '* * * * *' }, { path: '/2', schedule: '* * * * *' }], call: async (a, j) => { ran.push(j.path); await gate; return 'ok'; }, log: () => {}, atOnce: 1, spreadMs: 0 });
+  s.tick(new Date()); await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(ran, ['/1']); s.pause(true); assert.deepEqual(s.state(), { paused: true, active: 1 });
+  release(); await new Promise((r) => setTimeout(r, 20)); s.tick(new Date());
+  assert.deepEqual(ran, ['/1']); assert.deepEqual(s.state(), { paused: true, active: 0 });
+  s.pause(false); s.tick(new Date()); await new Promise((r) => setTimeout(r, 20)); assert.deepEqual(ran, ['/1', '/1', '/2']);
+});

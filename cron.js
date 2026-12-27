@@ -64,6 +64,7 @@ function createScheduler({ apps, jobsOf, call, log, atOnce = 2, spreadMs = SPREA
   const running = new Set();
   const waiting = [];
   let active = 0;
+  let paused = false;
   const next = () => {
     while (active < atOnce && waiting.length) {
       const { key, app, job } = waiting.shift();
@@ -80,7 +81,14 @@ function createScheduler({ apps, jobsOf, call, log, atOnce = 2, spreadMs = SPREA
     }
   };
   return {
+    /** Paused: nothing new starts. A job already running finishes; state() says how many still are. */
+    pause(on) {
+      paused = Boolean(on);
+      if (paused) for (const { key } of waiting.splice(0)) running.delete(key);
+    },
+    state: () => ({ paused, active }),
     tick(now) {
+      if (paused) return;
       for (const app of apps()) {
         for (const job of jobsOf(app)) {
           let due;
@@ -93,7 +101,7 @@ function createScheduler({ apps, jobsOf, call, log, atOnce = 2, spreadMs = SPREA
           if (!due || running.has(key) || (restUntil.get(key) || 0) > clock()) continue;
           running.add(key);
           const wait = Math.floor(position(key) * spreadMs);
-          const go = () => { waiting.push({ key, app, job }); next(); };
+          const go = () => { if (paused) { running.delete(key); return; } waiting.push({ key, app, job }); next(); };
           if (wait) setTimeout(go, wait).unref?.(); else go();
         }
       }

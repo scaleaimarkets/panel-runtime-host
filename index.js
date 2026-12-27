@@ -1050,6 +1050,9 @@ async function callCron(app, job) {
 }
 
 const scheduler = createScheduler({ apps: () => [...apps.values()], jobsOf: cronJobs, call: callCron, log: (m) => console.log(m), atOnce: Number(process.env.PANEL_RUNTIME_CRONS_AT_ONCE || 2) });
+// A pause outlives a restart of this host: it is a file next to the applications.
+const CRONS_PAUSED = path.join(ROOT, 'crons-paused');
+scheduler.pause(fs.existsSync(CRONS_PAUSED));
 {
   let lastMinute = Math.floor(Date.now() / 60000);
   setInterval(() => {
@@ -1722,6 +1725,19 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (!authorised(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+
+  // ------------------------------------------------------- scheduled jobs
+  if (pathname === '/crons' && req.method === 'GET') return sendJson(res, 200, scheduler.state());
+  if (pathname === '/crons' && req.method === 'POST') {
+    let body;
+    try { body = await readJson(req); } catch (err) { return sendJson(res, 400, { error: err.message }); }
+    if (typeof body.paused !== 'boolean') return sendJson(res, 400, { error: 'paused must be true or false' });
+    // The file first: a pause that would not survive a restart is no pause.
+    if (body.paused) fs.writeFileSync(CRONS_PAUSED, new Date().toISOString()); else fs.rmSync(CRONS_PAUSED, { force: true });
+    scheduler.pause(body.paused);
+    console.log(`[cron] ${body.paused ? 'paused' : 'resumed'}`);
+    return sendJson(res, 200, scheduler.state());
+  }
 
   // --------------------------------------------------------------- deploy
   if (req.method === 'POST' && pathname === '/deployments') {

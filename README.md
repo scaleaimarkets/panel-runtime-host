@@ -76,3 +76,5 @@ Jobs of one minute start spread over it, and a job that ran for more than 30 sec
 run. Turn it on for one copy of an application only, or its jobs run twice.
 To run only some of an application's jobs, list them on the host instead, with
 `PANEL_RUNTIME_CRONS={"<project slug>":["/api/cron/sync"]}`; no redeploy of the application is needed.
+`POST /crons {"paused":true}` stops every job of this host until `{"paused":false}`, across restarts; `GET /crons` says
+how many are still finishing. Use it before maintenance on something the jobs share.
