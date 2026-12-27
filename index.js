@@ -466,6 +466,11 @@ function stopProcess(app) {
   }, 4000).unref();
 }
 
+/** A newer release can arrive while this one is still being prepared. It must then never start. */
+function assertCurrent(app) {
+  if (app.retired) throw new Error('Replaced by a newer release before it started');
+}
+
 function failApp(app, message) {
   app.status = 'error';
   app.error = message;
@@ -822,6 +827,7 @@ async function launchProcess(app, workDir, env, job) {
 
   let exited = false;
   let exitDetail = null;
+  assertCurrent(app);
   const child = spawn('bash', ['-lc', startCommand], {
     cwd: workDir,
     env: startEnv,
@@ -866,6 +872,7 @@ async function launchProcess(app, workDir, env, job) {
     );
   }
 
+  assertCurrent(app);
   app.status = 'running';
   pushLog(app, 'Application is running', 'success');
   saveState(app);
@@ -1150,6 +1157,7 @@ async function buildAndStart(job) {
       await flushLogs(app);
       if (build.code !== 0) throw new Error(build.error || `Build step failed (exit ${build.code})`);
     }
+    assertCurrent(app);
 
     // ---------------------------------------------------------------- static
     if (mode === 'static') {

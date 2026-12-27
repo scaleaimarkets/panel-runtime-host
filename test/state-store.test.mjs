@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -51,4 +51,36 @@ test('saves survive a store that is waking up, and an old copy never replaces a 
     host = start(); assert.ok(await up());
     assert.ok(await until(async () => (await body('new')) === 'v2'), 'the newest version comes back after a restart');
   } finally { host.kill('SIGKILL'); store.close(); cb.close(); }
+});
+
+test('two releases started together leave only the newer one running', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'prt-'));
+  const beat = join(root, 'beats');
+  writeFileSync(beat, '');
+  const cb = createServer((q, r) => { q.resume(); q.on('end', () => r.end('{}')); });
+  const cp = await listen(cb);
+  const make = (id) => {
+    const dir = repo(root, id);
+    writeFileSync(join(dir, 'server.js'), `require('http').createServer((q, r) => r.end('${id}')).listen(process.env.PORT, '127.0.0.1'); setInterval(() => require('fs').appendFileSync(${JSON.stringify(beat)}, '${id} '), 50)`);
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'y'], { cwd: dir });
+    return { deploymentId: id, projectId: 'p2', projectSlug: 'app', deploymentSlug: id, gitURL: dir, gitBranch: 'main', framework: 'node', runtime: 'server', installCommand: 'sleep 0.8', buildCommand: 'true', startCommand: 'node server.js', callbackUrl: `http://127.0.0.1:${cp}/`, callbackToken: 't' };
+  };
+  const port = 22000 + (process.pid % 900);
+  // A real clone takes seconds, so its files land after the replaced release's folder was cleaned up.
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nsleep 0.6\nexec ${execFileSync('which', ['git']).toString().trim()} "$@"\n`, { mode: 0o755 });
+  const host = spawn(process.execPath, ['index.js'], { stdio: 'ignore', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PORT: String(port), PANEL_RUNTIME_PORT: String(port), PANEL_RUNTIME_TOKEN: 'tok', PANEL_RUNTIME_ROOT: mkdtempSync(join(root, 'r-')), PANEL_RUNTIME_MIN_FREE_MB: '0' } });
+  const h = { authorization: 'Bearer tok', 'content-type': 'application/json' };
+  const beats = () => readFileSync(beat, 'utf8').split(' ');
+  try {
+    assert.ok(await until(() => fetch(`http://127.0.0.1:${port}/health`).then((r) => r.ok, () => false)));
+    const jobs = [make('first'), make('second')];
+    for (const j of jobs) await fetch(`http://127.0.0.1:${port}/deployments`, { method: 'POST', headers: h, body: JSON.stringify(j) });
+    assert.ok(await until(() => beats().includes('second')), 'the newer release runs');
+    await new Promise((r) => setTimeout(r, 2500));
+    const before = beats().length;
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.deepEqual([...new Set(beats().slice(before).filter(Boolean))], ['second'], 'nothing else is still running');
+  } finally { await fetch(`http://127.0.0.1:${port}/deployments/second/stop`, { method: 'POST', headers: h }).catch(() => {}); host.kill('SIGTERM'); cb.close(); }
 });
