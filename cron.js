@@ -5,6 +5,10 @@
  * Vercel called these for the applications that moved here: GET <path> with `Authorization: Bearer <CRON_SECRET>`,
  * on a five-field cron expression in UTC. A project opts in with PANEL_CRONS=1, so that a second copy of an
  * application never repeats its emails or payments. A job still running when it is due again is skipped.
+ *
+ * Jobs due in the same minute start spread over its first 45 seconds, always at the same second for the same job, so
+ * that they do not all ask the shared services at once. A job that took longer than half a minute then rests for as
+ * long as it ran: an "every minute" job that needs two minutes would otherwise use those services without a pause.
  */
 
 const RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
@@ -40,11 +44,23 @@ function parseCron(expression) {
   };
 }
 
+const SPREAD_MS = 45_000;
+const REST_AFTER_MS = 30_000;
+/** A steady position between 0 and 1 for a name. */
+function position(name) {
+  let h = 2166136261;
+  for (const c of name) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  h = Math.imul(h ^ (h >>> 16), 2246822507); // similar names must not end up side by side
+  h = Math.imul(h ^ (h >>> 13), 3266489909);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
 /**
  * call(app, job) performs one request and resolves with a short result. jobsOf(app) returns [{ path, schedule }].
  * atOnce limits how many jobs of this host run together; the rest wait their turn.
  */
-function createScheduler({ apps, jobsOf, call, log, atOnce = 2 }) {
+function createScheduler({ apps, jobsOf, call, log, atOnce = 2, spreadMs = SPREAD_MS, clock = Date.now }) {
+  const restUntil = new Map();
   const running = new Set();
   const waiting = [];
   let active = 0;
@@ -52,10 +68,15 @@ function createScheduler({ apps, jobsOf, call, log, atOnce = 2 }) {
     while (active < atOnce && waiting.length) {
       const { key, app, job } = waiting.shift();
       active += 1;
+      const started = clock();
       Promise.resolve()
         .then(() => call(app, job))
         .then((r) => log(`[cron] ${key} ${r}`), (err) => log(`[cron] ${key} failed: ${err.message}`))
-        .finally(() => { active -= 1; running.delete(key); next(); });
+        .finally(() => {
+          const took = clock() - started;
+          if (took > REST_AFTER_MS) restUntil.set(key, clock() + took); else restUntil.delete(key);
+          active -= 1; running.delete(key); next();
+        });
     }
   };
   return {
@@ -69,9 +90,11 @@ function createScheduler({ apps, jobsOf, call, log, atOnce = 2 }) {
             continue;
           }
           const key = `${app.slug || app.id} ${job.path}`;
-          if (!due || running.has(key)) continue;
+          if (!due || running.has(key) || (restUntil.get(key) || 0) > clock()) continue;
           running.add(key);
-          waiting.push({ key, app, job });
+          const wait = Math.floor(position(key) * spreadMs);
+          const go = () => { waiting.push({ key, app, job }); next(); };
+          if (wait) setTimeout(go, wait).unref?.(); else go();
         }
       }
       next();

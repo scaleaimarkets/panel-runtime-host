@@ -71,7 +71,8 @@ Deploying such a project as static files loses every API call, sign-in included.
 
 With `PANEL_CRONS=1` on a project, the host reads `crons` from its `vercel.json` and calls each path on its schedule
 (UTC) with `Authorization: Bearer <CRON_SECRET>`, waking the application when it sleeps. Two run at a time per host
-(`PANEL_RUNTIME_CRONS_AT_ONCE`), and a job still running is skipped. `GET /deployments/<id>` shows each job's last
+(`PANEL_RUNTIME_CRONS_AT_ONCE`), and a job still running is skipped.
+Jobs of one minute start spread over it, and a job that ran for more than 30 seconds rests as long as it ran. `GET /deployments/<id>` shows each job's last
 run. Turn it on for one copy of an application only, or its jobs run twice.
 To run only some of an application's jobs, list them on the host instead, with
 `PANEL_RUNTIME_CRONS={"<project slug>":["/api/cron/sync"]}`; no redeploy of the application is needed.
