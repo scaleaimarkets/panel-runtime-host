@@ -628,12 +628,28 @@ function removeState(id) {
   void remoteDeleteState(id);
 }
 
+/**
+ * A project has two lines: its live version and its preview. A deployment only ever replaces one of its own line.
+ * A job that does not name its target is live, as every job was before previews were told apart.
+ */
+function isPreview(job) {
+  return Boolean(job) && job.target === 'preview';
+}
+
+function lineOf(job) {
+  return `${job.projectId}:${isPreview(job) ? 'preview' : 'live'}`;
+}
+
+function sameLine(a, b) {
+  return Boolean(a && b) && lineOf(a) === lineOf(b);
+}
+
 /** Drop the project's failed and stopped deployments (small disks). A version that still answers is left alone. */
 function pruneOldDeployments(current) {
   if (!current || !current.job) return;
   for (const [id, other] of [...apps.entries()]) {
     if (id === current.id) continue;
-    if (!other.job || other.job.projectId !== current.job.projectId) continue;
+    if (!sameLine(other.job, current.job)) continue;
     if (other.status !== 'error' && other.status !== 'stopped') continue;
     other.retired = true;
     apps.delete(id);
@@ -664,7 +680,7 @@ function findApp(id) {
  * it wait. The returned function ends the hand-over.
  */
 async function beginHandover(current) {
-  const others = [...apps.values()].filter((a) => a !== current && a.job && a.job.projectId === current.job.projectId);
+  const others = [...apps.values()].filter((a) => a !== current && sameLine(a.job, current.job));
   let done;
   const settled = new Promise((resolve) => { done = resolve; });
   const paused = others.filter((a) => a.status === 'running' && alwaysOn(a));
@@ -686,12 +702,12 @@ async function beginHandover(current) {
   };
 }
 
-/** One project serves one deployment at a time: stop and forget all the others. */
+/** Each line of a project serves one deployment at a time: stop and forget the others of that line. */
 function retireOtherDeployments(current) {
   if (!current || !current.job) return;
   for (const [id, other] of [...apps.entries()]) {
     if (id === current.id) continue;
-    if (!other.job || other.job.projectId !== current.job.projectId) continue;
+    if (!sameLine(other.job, current.job)) continue;
     other.retired = true;
     successors.set(id, current.id);
     try {
@@ -1011,6 +1027,8 @@ try {
 
 /** The schedules in the application's vercel.json that are turned on. */
 function cronJobs(app) {
+  // The live version runs the jobs. A preview next to it would run each of them a second time.
+  if (isPreview(app.job)) return [];
   const env = (app.job && app.job.env) || {};
   const listed = HOST_CRONS[app.job && app.job.projectSlug];
   const all = String(env.PANEL_CRONS || '') === '1';
@@ -1108,13 +1126,13 @@ async function restoreApps() {
     }
     if (records.length > 0) console.log(`[runtime] loaded ${records.length} saved deployment(s) from the state store`);
   }
-  // A project has one current deployment: restore only its newest record and
+  // Each line of a project has one current deployment: restore only its newest record and
   // drop the older ones, so a restart never brings back a pile of old apps.
   // A version that was live goes before a newer one that failed.
   {
     const newest = new Map();
     for (const rec of records) {
-      const pid = rec && rec.job && rec.job.projectId;
+      const pid = rec && rec.job && rec.job.projectId && lineOf(rec.job);
       if (!pid) continue;
       const ts = Number(rec.savedAt || rec.startedAt || 0);
       const prev = newest.get(pid);
@@ -1124,7 +1142,7 @@ async function restoreApps() {
     const keep = new Set([...newest.values()].map((r) => String(r.id)));
     const kept = [];
     for (const rec of records) {
-      const pid = rec && rec.job && rec.job.projectId;
+      const pid = rec && rec.job && rec.job.projectId && lineOf(rec.job);
       if (pid && !keep.has(String(rec.id))) {
         removeState(String(rec.id));
         continue;
@@ -1221,8 +1239,8 @@ async function restoreApps() {
 }
 
 /** A fresh deployment of the same project that arrived while this host was still bringing old ones back. */
-function replacedWhileRestoring(id, projectId) {
-  return [...apps.values()].some((a) => a.id !== id && a.job && !a.job.restore && a.job.callbackUrl && a.job.projectId === projectId && a.status !== 'error');
+function replacedWhileRestoring(id, job) {
+  return [...apps.values()].some((a) => a.id !== id && a.job && !a.job.restore && a.job.callbackUrl && sameLine(a.job, job) && a.status !== 'error');
 }
 
 const FONT_RETRY_MS = Number(process.env.PANEL_RUNTIME_FONT_RETRY_MS ?? 15000);
@@ -1239,7 +1257,7 @@ function buildAndStart(job) {
 
 async function buildAndStartNow(job) {
   const id = safeId(job.deploymentId);
-  if (job.restore && replacedWhileRestoring(id, job.projectId)) {
+  if (job.restore && replacedWhileRestoring(id, job)) {
     console.log(`[runtime] not restoring ${id}: a newer deployment of the project is here`);
     removeState(id);
     return null;
@@ -1279,6 +1297,9 @@ async function buildAndStartNow(job) {
     if (!job.gitURL) throw new Error('gitURL is required');
     if (!job.restore && (!job.callbackUrl || !job.callbackToken)) {
       throw new Error('callbackUrl and callbackToken are required');
+    }
+    if (isPreview(job) && alwaysOn(app)) {
+      throw new Error('No preview was started: this application runs its own timers (PANEL_ALWAYS_ON), and a preview would do their work a second time next to the live version. To allow previews, set PANEL_ALWAYS_ON for production only and make sure the preview settings do not start the timers.');
     }
 
     app.status = 'building';
@@ -1769,13 +1790,22 @@ const server = http.createServer(async (req, res) => {
   }
 
   // ------------------------------------------------------ deployment state
-  const depMatch = pathname.match(/^\/deployments\/([^/]+)(\/logs|\/stop)?$/);
+  const depMatch = pathname.match(/^\/deployments\/([^/]+)(\/logs|\/stop|\/promote)?$/);
   if (depMatch) {
     const id = decodeURIComponent(depMatch[1]);
     const app = apps.get(id);
     if (depMatch[2] === '/logs' && req.method === 'GET') {
       if (!app) return sendJson(res, 404, { error: 'Deployment not found' });
       return sendJson(res, 200, { deploymentId: id, status: app.status, logs: app.logs });
+    }
+    if (depMatch[2] === '/promote' && req.method === 'POST') {
+      if (!app || !['running', 'sleeping'].includes(app.status)) return sendJson(res, 404, { error: 'This version is no longer running' });
+      if (isPreview(app.job)) {
+        app.job.target = 'production';
+        saveState(app);
+        retireOtherDeployments(app);
+      }
+      return sendJson(res, 200, { ok: true, deploymentId: id });
     }
     if ((depMatch[2] === '/stop' && req.method === 'POST') || (!depMatch[2] && req.method === 'DELETE')) {
       if (!app) return sendJson(res, 404, { error: 'Deployment not found' });

@@ -56,6 +56,13 @@ The `Dockerfile` here is the upstream one with the patched `index.js` and
 - **Builds take turns**: one at a time per host.
 - **Disk**: put `PANEL_RUNTIME_ROOT` on a persistent disk and a restart answers from it, with no rebuild.
 
+## Previews
+
+A job with `"target": "preview"` runs next to the live version of its project. It replaces only the project's previous
+preview, never the live version, and it runs no scheduled jobs. A project with `PANEL_ALWAYS_ON=1` in its preview
+settings gets no preview, because its timers would do their work twice. `POST /deployments/<id>/promote` makes a
+preview the live version. A job without a target is live.
+
 ## A built site with `api/` functions
 
 `adapters/vercel-app.cjs` serves a built frontend and its Vercel-style `api/` directory from one process, following
